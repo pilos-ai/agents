@@ -30,6 +30,25 @@ const RELAY_SAFE_SETTINGS = new Set([
   'security_telemetry',
 ])
 
+/**
+ * Permission mode for every Claude session the relay starts on behalf of a
+ * phone. Never 'bypass': that adds --dangerously-skip-permissions.
+ */
+export const REMOTE_PERMISSION_MODE = 'supervised'
+
+export type RelayCredential = { licenseKey: string } | { accountToken: string }
+
+/** Pick the secret the desktop presents to the relay, or null if it has none. */
+export function relayCredential(
+  licenseKey: string | null | undefined,
+  pilosAuth: { token?: string | null } | null | undefined,
+): RelayCredential | null {
+  if (typeof licenseKey === 'string' && licenseKey) return { licenseKey }
+  const token = pilosAuth?.token
+  if (typeof token === 'string' && token) return { accountToken: token }
+  return null
+}
+
 interface JsonRpcRequest {
   jsonrpc: '2.0'
   id: string | number
@@ -80,16 +99,18 @@ export class RelayClient {
   connect(): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return
 
-    // Identity for the relay room. Device pairing used to require a paid licence
-    // key; now that Pilos is free, a registered account email works too — the
-    // server namespaces those rooms as `account:<email>`. A licence key still
-    // wins when present so existing paired devices keep their room.
-    const licenseKey = this.settings.get('licenseKey') as string
-    const pilosAuth = this.settings.get('pilos_auth') as { email?: string } | null
-    const accountEmail = pilosAuth?.email
+    // Credential for the relay room. The server accepts only secrets (EX-1):
+    // a legacy paid licence key, or the account session token issued at sign-in.
+    // An account email on its own is never sent — it used to be enough to join
+    // a room and drive this desktop. A licence key still wins when present so
+    // phones paired under it keep their room.
+    const credential = relayCredential(
+      this.settings.get('licenseKey') as string | null,
+      this.settings.get('pilos_auth') as { token?: string | null } | null,
+    )
     const machineId = this.getOrCreateMachineId()
-    if ((!licenseKey && !accountEmail) || !machineId) {
-      devLog('[RelayClient] No account or licence identity — skipping connect')
+    if (!credential || !machineId) {
+      devLog('[RelayClient] No licence key or account session — skipping connect')
       return
     }
 
@@ -115,7 +136,7 @@ export class RelayClient {
       // Authenticate as desktop
       this.safeSend({
         type: 'auth',
-        ...(licenseKey ? { licenseKey } : { accountEmail }),
+        ...credential,
         role: 'desktop',
         machineId,
       })
@@ -139,6 +160,12 @@ export class RelayClient {
     this.ws.on('close', (code, reason) => {
       devLog(`[RelayClient] Disconnected: ${code} ${reason}`)
       this.cleanup()
+      // 4003/4004/4005 = credential refused (missing, invalid/expired, email not
+      // confirmed). Retrying with the same credential cannot succeed; connect()
+      // runs again when the user signs in.
+      if (code === 4003 || code === 4004 || code === 4005) {
+        this.intentionalClose = true
+      }
       if (!this.intentionalClose) {
         this.scheduleReconnect()
       }
@@ -408,6 +435,10 @@ export class RelayClient {
           projectPath: raw.projectPath,
           model:       raw.model,
           resume:      raw.resume,
+          // ClaudeProcess defaults to 'bypass' (--dangerously-skip-permissions).
+          // A session started from a phone must never get that: tool use goes
+          // through the normal approval flow instead (EX-1).
+          permissionMode: REMOTE_PERMISSION_MODE,
         }
 
         // Look up stored CLI session ID for resume (mirrors ipc-handlers.ts logic)
@@ -448,6 +479,7 @@ export class RelayClient {
             prompt: message,
             images,
             projectPath: (conv?.project_path as string) || '',
+            permissionMode: REMOTE_PERMISSION_MODE,
           }
 
           // Resume existing CLI session if available (only if model hasn't changed)
