@@ -17,7 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # macos-latest became macOS 26, where electron-builder 25.1.8 cannot
+          # unlock its temporary signing keychain (set-key-partition-list fails).
+          - os: macos-15
             platform: --mac
           - os: windows-2022
             platform: --win
